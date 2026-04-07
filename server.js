@@ -39,7 +39,7 @@ app.post('/publish', async (req, res) => {
     }
 });
 
-const PORT = 3000;
+const PORT = 3002;
 app.listen(PORT, () => {
     console.log(`\n========================================`);
     console.log(`🚀 Automated Blog Publisher Server is live!`);

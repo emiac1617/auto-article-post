@@ -27,7 +27,7 @@ docker-compose up -d --build
 
 ### Step 4: Verify it's running
 ```bash
-curl http://localhost:3000/
+curl http://localhost:3002/
 # → {"status":"ok","service":"auto-article-post","uptime":...}
 ```
 
@@ -56,7 +56,7 @@ Publishes an article to a target site.
 
 **Request:**
 ```bash
-curl -X POST http://localhost:3000/publish \
+curl -X POST http://localhost:3002/publish \
   -H "Content-Type: application/json" \
   -d '{
     "domain": "activoblog.com",
@@ -79,7 +79,7 @@ curl -X POST http://localhost:3000/publish \
 Health check endpoint.
 
 ```bash
-curl http://localhost:3000/
+curl http://localhost:3002/
 ```
 
 ---
@@ -100,4 +100,4 @@ curl http://localhost:3000/
 
 1. **Cookie Expiry**: Cookies expire every ~12 days. Run the cookie refresh command when publishing fails with auth errors.
 2. **Chromium on Server**: The Docker image installs all Chromium system dependencies — no extra setup needed on the server.
-3. **Port**: Server runs on port `3000`. Use a reverse proxy (Nginx, Caddy) to expose it publicly with SSL.
+3. **Port**: Server runs on port `3002`. Use a reverse proxy (Nginx, Caddy) to expose it publicly with SSL.

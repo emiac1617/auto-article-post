@@ -67,14 +67,14 @@ RUN mkdir -p /app/sessions
 
 # ── Runtime environment ──
 ENV NODE_ENV=production
-ENV PORT=3000
+ENV PORT=3002
 
 # Expose API port
-EXPOSE 3000
+EXPOSE 3002
 
 # Health check — hits the server root to confirm it's alive
 HEALTHCHECK --interval=30s --timeout=10s --start-period=15s --retries=3 \
-    CMD node -e "require('http').get('http://localhost:3000/', (r) => process.exit(r.statusCode < 500 ? 0 : 1)).on('error', () => process.exit(1))"
+    CMD node -e "require('http').get('http://localhost:3002/', (r) => process.exit(r.statusCode < 500 ? 0 : 1)).on('error', () => process.exit(1))"
 
 # Non-root user for security
 RUN groupadd -r appuser && useradd -r -g appuser appuser \

@@ -61,7 +61,7 @@ curl -X POST http://localhost:3002/publish \
   -d '{
     "domain": "activoblog.com",
     "title": "My Article Title",
-    "content_html": "<p>Article body goes here.</p>"
+    "content": "<p>Article body goes here.</p>"
   }'
 ```
 

@@ -1,0 +1,28 @@
+version: '3.8'
+
+services:
+  auto-article-post:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: auto-article-post
+    restart: unless-stopped
+    ports:
+      - "3000:3000"
+    volumes:
+      # Persist session cookies so they survive container restarts
+      - ./sessions:/app/sessions
+    environment:
+      - NODE_ENV=production
+      - PORT=3000
+    healthcheck:
+      test: ["CMD", "node", "-e", "require('http').get('http://localhost:3000/', (r) => process.exit(r.statusCode < 500 ? 0 : 1)).on('error', () => process.exit(1))"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 15s
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "10m"
+        max-file: "3"

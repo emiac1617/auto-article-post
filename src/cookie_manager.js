@@ -1,182 +1,269 @@
-const { chromium } = require('playwright-extra');
-const stealthPlugin = require('puppeteer-extra-plugin-stealth');
+const fs = require("fs");
+const { chromium } = require("playwright-extra");
+const stealthPlugin = require("puppeteer-extra-plugin-stealth");
+const { AppError } = require("./errors");
+const logger = require("./logger");
+const { config, getConfiguredDomains, getSiteConfig } = require("./config");
+const { buildPersona, humanType, randomDelay, randomMouseMove } = require("./human");
+const {
+  ensureSessionsDirectoryWritable,
+  getCookieFileInfo,
+  getCookieStatuses,
+  writeCookieFile,
+} = require("./session_store");
+const serviceState = require("./service_state");
+
 chromium.use(stealthPlugin());
-const fs   = require('fs');
-const path = require('path');
 
-// ─────────────────────────────────────────────
-//  CREDENTIALS
-// ─────────────────────────────────────────────
-const credentials = {
-    'activoblog.com'  : { u: 'stud123', p: 'emiac@1617' },
-    'blog-gold.com'   : { u: 'stud123', p: 'emiac@1617' },
-    'aboutyoublog.com': { u: 'stud123', p: 'emiac@1617' },
-};
+const refreshLocks = new Map();
+let schedulerHandle = null;
 
-// ─────────────────────────────────────────────
-//  HUMAN SIMULATION UTILITIES
-// ─────────────────────────────────────────────
-
-/** Random delay between min–max ms */
-function randomDelay(minMs, maxMs) {
-    const ms = Math.floor(Math.random() * (maxMs - minMs + 1)) + minMs;
-    return new Promise(resolve => setTimeout(resolve, ms));
+function cookiesToHeader(cookies) {
+  return cookies.map((cookie) => `${cookie.name}=${cookie.value}`).join("; ");
 }
 
-/**
- * Type text in a human-like way:
- * - Uses page.fill() to properly trigger JS framework (React/Vue) state
- * - Adds a realistic typing delay based on text length
- * - Simulates a human pausing after finishing
- */
-async function humanType(page, selector, text) {
-    await page.click(selector);          // focus the field
-    await randomDelay(300, 800);         // pause after clicking
+async function withRefreshLock(domain, task) {
+  if (refreshLocks.has(domain)) {
+    return refreshLocks.get(domain);
+  }
 
-    // Clear field first then fill — triggers React/Vue onChange correctly
-    await page.fill(selector, '');
-    await randomDelay(200, 500);
-    await page.fill(selector, text);
+  const promise = (async () => {
+    try {
+      return await task();
+    } finally {
+      refreshLocks.delete(domain);
+    }
+  })();
 
-    // Simulate "typing time" (avg 80ms per char)
-    const typingTime = text.length * (Math.floor(Math.random() * 60) + 60);
-    await new Promise(resolve => setTimeout(resolve, typingTime));
-
-    // Short pause after finishing (like they're double-checking)
-    await randomDelay(400, 1200);
+  refreshLocks.set(domain, promise);
+  return promise;
 }
 
-/**
- * Move mouse to a random position on page (simulates random cursor movement)
- */
-async function randomMouseMove(page) {
-    const x = Math.floor(Math.random() * 800) + 100;
-    const y = Math.floor(Math.random() * 400) + 100;
-    await page.mouse.move(x, y, { steps: Math.floor(Math.random() * 10) + 5 });
+function getDomainCredentials(domain) {
+  const site = getSiteConfig(domain);
+  if (!site) {
+    throw new AppError(`Unsupported domain: ${domain}`, {
+      code: "UNSUPPORTED_DOMAIN",
+      status: 400,
+    });
+  }
+
+  if (!site.credentials.u || !site.credentials.p) {
+    throw new AppError(`Credentials are not configured for ${domain}`, {
+      code: "MISSING_CREDENTIALS",
+      status: 500,
+      details: {
+        domain,
+      },
+    });
+  }
+
+  return site.credentials;
 }
 
-// ─────────────────────────────────────────────
-//  MAIN COOKIE GENERATOR
-// ─────────────────────────────────────────────
+async function generateCookies(domain, options = {}) {
+  return withRefreshLock(domain, async () => {
+    const site = getSiteConfig(domain);
+    if (!site) {
+      throw new AppError(`Unsupported domain: ${domain}`, {
+        code: "UNSUPPORTED_DOMAIN",
+        status: 400,
+      });
+    }
 
-async function generateCookies(domain) {
-    console.log(`\n⏳ Generating cookies for ${domain}...`);
+    await ensureSessionsDirectoryWritable();
+    const creds = getDomainCredentials(domain);
+    const persona = buildPersona();
+
+    logger.info("cookies.generate.start", {
+      requestId: options.requestId,
+      domain,
+      reason: options.reason || "manual",
+    });
 
     const browser = await chromium.launch({
-        headless: true,
-        args: [
-            '--no-sandbox',
-            '--disable-setuid-sandbox',
-            '--disable-blink-features=AutomationControlled',
-        ]
+      headless: true,
+      args: ["--no-sandbox", "--disable-setuid-sandbox", "--disable-blink-features=AutomationControlled"],
     });
-
-    // Randomize viewport slightly so fingerprint changes each run
-    const width  = 1280 + Math.floor(Math.random() * 200);
-    const height = 768  + Math.floor(Math.random() * 150);
-
-    const context = await browser.newContext({
-        viewport: { width, height },
-        locale: 'en-US',
-        timezoneId: 'America/New_York',
-        userAgent: 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36',
-    });
-
-    const page = await context.newPage();
-
-    const creds = credentials[domain];
-    if (!creds) throw new Error(`Unknown credentials for ${domain}`);
 
     try {
-        // ── Step 1: Open sign-in page ──
-        console.log(`[${domain}] Opening sign-in page...`);
-        await page.goto(`https://${domain}/sign-in`, { waitUntil: 'networkidle' });
+      const browserContext = await browser.newContext({
+        viewport: persona.viewport,
+        locale: persona.locale,
+        timezoneId: persona.timezoneId,
+        userAgent: persona.userAgent,
+      });
 
-        // Wait for the login form fields to be visible
-        await page.waitForSelector('#field-user', { state: 'visible', timeout: 15000 });
+      const page = await browserContext.newPage();
 
-        // Human pause — like reading the login form (1–3 sec)
-        await randomDelay(1000, 3000);
-        await randomMouseMove(page);
+      await page.goto(site.urls.signIn, {
+        waitUntil: "networkidle",
+        timeout: config.requestTimeoutMs,
+      });
+      await page.waitForSelector(site.selectors.loginUser, {
+        state: "visible",
+        timeout: config.requestTimeoutMs,
+      });
 
-        // ── Step 2: Type username/email like a human ──
-        console.log(`[${domain}] Typing email...`);
-        await humanType(page, '#field-user', creds.u);
+      await randomDelay(800, 2200);
+      await randomMouseMove(page);
 
-        // Pause between username and password (0.5–2 sec)
-        await randomDelay(500, 2000);
-        await randomMouseMove(page);
+      await humanType(page, site.selectors.loginUser, creds.u);
+      await randomDelay(400, 1500);
+      await randomMouseMove(page);
+      await humanType(page, site.selectors.loginPassword, creds.p);
+      await randomDelay(700, 2000);
+      await randomMouseMove(page);
 
-        // ── Step 3: Type password like a human ──
-        console.log(`[${domain}] Typing password...`);
-        await humanType(page, '#field-password', creds.p);
+      await page.getByRole("button", { name: site.selectors.loginButtonText }).click();
+      await page.waitForNavigation({
+        waitUntil: "networkidle",
+        timeout: config.requestTimeoutMs,
+      }).catch(() => null);
 
-        // Pause before clicking login — like a human double-checking (1–3 sec)
-        await randomDelay(1000, 3000);
-        await randomMouseMove(page);
+      if (page.url().includes("/sign-in")) {
+        throw new AppError(`Login failed for ${domain}`, {
+          code: "LOGIN_FAILED",
+          status: 502,
+          retryable: true,
+          details: {
+            url: page.url(),
+          },
+        });
+      }
 
-        // ── Step 4: Click Login ──
-        console.log(`[${domain}] Clicking Log in button...`);
-        await page.click('button:has-text("Log in")');
+      await randomDelay(1000, 2500);
+      await page.goto(site.urls.newPost, {
+        waitUntil: "domcontentloaded",
+        timeout: config.requestTimeoutMs,
+      });
+      await page.waitForSelector(site.selectors.editorReady, {
+        state: "attached",
+        timeout: config.requestTimeoutMs,
+      });
 
-        // Wait for navigation after login
-        await page.waitForNavigation({ waitUntil: 'networkidle', timeout: 15000 }).catch(() => {});
+      const cookies = await browserContext.cookies();
+      await writeCookieFile(domain, cookies);
+      serviceState.recordCookieRefresh(domain, {
+        success: true,
+        reason: options.reason || "manual",
+      });
 
-        // ── Verify login was successful ──
-        const currentUrl = page.url();
-        if (currentUrl.includes('sign-in')) {
-            throw new Error(`Login FAILED for ${domain} — still on sign-in page. Check credentials! URL: ${currentUrl}`);
-        }
-        console.log(`[${domain}] ✅ Login successful! Redirected to: ${currentUrl}`);
+      logger.info("cookies.generate.success", {
+        requestId: options.requestId,
+        domain,
+      });
 
-        // Human pause after login — like reading the dashboard (2–5 sec)
-        await randomDelay(2000, 5000);
-        await randomMouseMove(page);
+      return cookies;
+    } catch (error) {
+      serviceState.recordCookieRefresh(domain, {
+        success: false,
+        reason: options.reason || "manual",
+        error: error.message,
+      });
 
-        // ── Step 5: Navigate to new-post page ──
-        console.log(`[${domain}] Navigating to editor...`);
-        await page.goto(`https://${domain}/new-post`, { waitUntil: 'domcontentloaded' });
+      logger.error("cookies.generate.failed", {
+        requestId: options.requestId,
+        domain,
+        error,
+      });
 
-        // Wait for editor to be ready
-        await page.waitForSelector('#title', { state: 'attached', timeout: 10000 });
-
-        // Short pause after editor loads (1–2 sec)
-        await randomDelay(1000, 2000);
-
-        // ── Step 6: Save cookies ──
-        const cookies    = await context.cookies();
-        const cookiePath = path.join(__dirname, `../sessions/${domain}_cookies.json`);
-        fs.writeFileSync(cookiePath, JSON.stringify(cookies, null, 2));
-        console.log(`✅ Cookies generated for ${domain}: ${cookiePath}`);
-
-    } catch (e) {
-        console.error(`❌ Error generating cookies for ${domain}:`, e.message);
+      throw new AppError(`Cookie generation failed for ${domain}`, {
+        code: "COOKIE_GENERATION_FAILED",
+        status: 502,
+        retryable: true,
+        cause: error,
+      });
     } finally {
-        await browser.close();
+      await browser.close();
     }
+  });
 }
 
-// ─────────────────────────────────────────────
-//  CLI ENTRY POINT
-// ─────────────────────────────────────────────
+async function ensureCookies(domain, options = {}) {
+  const info = getCookieFileInfo(domain);
+  if (options.force || !info.exists || info.stale) {
+    await generateCookies(domain, {
+      requestId: options.requestId,
+      reason: options.reason || (!info.exists ? "missing" : "stale"),
+    });
+  }
 
-async function main() {
-    const args   = process.argv.slice(2);
-    const domain = args[0];
-    if (domain) {
-        await generateCookies(domain);
-    } else {
-        // Add delay between each site login to look natural
-        await generateCookies('activoblog.com');
-        await randomDelay(3000, 8000); // wait 3–8s before next site login
-        await generateCookies('blog-gold.com');
-        await randomDelay(3000, 8000);
-        await generateCookies('aboutyoublog.com');
+  const filePath = info.path;
+  const raw = fs.readFileSync(filePath, "utf-8");
+  const cookies = JSON.parse(raw);
+  return {
+    cookies,
+    cookieHeader: cookiesToHeader(cookies),
+    cookieInfo: getCookieFileInfo(domain),
+  };
+}
+
+async function refreshConfiguredDomains(options = {}) {
+  const domains = options.domain ? [options.domain] : getConfiguredDomains();
+  const results = [];
+
+  for (const domain of domains) {
+    try {
+      const info = getCookieFileInfo(domain);
+      if (!options.force && info.exists && !info.stale) {
+        results.push({ domain, refreshed: false, reason: "fresh" });
+        continue;
+      }
+
+      await generateCookies(domain, {
+        requestId: options.requestId,
+        reason: options.reason || "scheduler",
+      });
+      results.push({ domain, refreshed: true });
+    } catch (error) {
+      results.push({ domain, refreshed: false, error: error.message });
     }
+  }
+
+  serviceState.recordSchedulerRun({
+    reason: options.reason || "scheduler",
+    results,
+  });
+
+  return results;
 }
 
-if (require.main === module) {
-    main();
+function startCookieRefreshScheduler() {
+  if (!config.schedulerEnabled || schedulerHandle) {
+    return schedulerHandle;
+  }
+
+  schedulerHandle = setInterval(() => {
+    refreshConfiguredDomains({ reason: "scheduler" }).catch((error) => {
+      logger.error("cookies.scheduler.failed", { error });
+    });
+  }, config.schedulerIntervalMs);
+
+  return schedulerHandle;
 }
 
-module.exports = { generateCookies };
+function stopCookieRefreshScheduler() {
+  if (schedulerHandle) {
+    clearInterval(schedulerHandle);
+    schedulerHandle = null;
+  }
+}
+
+function schedulerStatus() {
+  return {
+    enabled: config.schedulerEnabled,
+    intervalMs: config.schedulerIntervalMs,
+    running: Boolean(schedulerHandle),
+  };
+}
+
+module.exports = {
+  ensureCookies,
+  generateCookies,
+  getCookieStatuses,
+  refreshConfiguredDomains,
+  schedulerStatus,
+  startCookieRefreshScheduler,
+  stopCookieRefreshScheduler,
+};

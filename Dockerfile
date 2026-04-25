@@ -45,6 +45,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     libglu1-mesa \
     fonts-liberation \
     libfontconfig1 \
+    gosu \
     # Cleanup
     && rm -rf /var/lib/apt/lists/*
 
@@ -56,14 +57,15 @@ COPY --from=builder /app/node_modules ./node_modules
 # Copy application source
 COPY server.js .
 COPY src/ ./src/
+COPY docker-entrypoint.sh ./docker-entrypoint.sh
 
 # ── Install Playwright's bundled Chromium browser ──
 # PLAYWRIGHT_BROWSERS_PATH tells Playwright where to store/find browsers
 ENV PLAYWRIGHT_BROWSERS_PATH=/app/ms-playwright
 RUN npx playwright install chromium
 
-# ── Create sessions directory (for cookie persistence) ──
-RUN mkdir -p /app/sessions
+# ── Create writable runtime directories ──
+RUN mkdir -p /app/sessions /app/logs
 
 # ── Runtime environment ──
 ENV NODE_ENV=production
@@ -74,11 +76,11 @@ EXPOSE 3002
 
 # Health check — hits the server root to confirm it's alive
 HEALTHCHECK --interval=30s --timeout=10s --start-period=15s --retries=3 \
-    CMD node -e "require('http').get('http://localhost:3002/', (r) => process.exit(r.statusCode < 500 ? 0 : 1)).on('error', () => process.exit(1))"
+    CMD node -e "const port = process.env.PORT || 3002; require('http').get('http://localhost:' + port + '/health', (r) => process.exit(r.statusCode < 500 ? 0 : 1)).on('error', () => process.exit(1))"
 
 # Non-root user for security
 RUN groupadd -r appuser && useradd -r -g appuser appuser \
-    && chown -R appuser:appuser /app
-USER appuser
+    && chown -R appuser:appuser /app \
+    && chmod +x /app/docker-entrypoint.sh
 
-CMD ["node", "server.js"]
+ENTRYPOINT ["./docker-entrypoint.sh"]

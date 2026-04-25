@@ -1,103 +1,165 @@
-# Auto Article Post — Server Deployment Guide
+# Auto Article Post
 
-## 📦 Project Overview
-Automated article publisher that posts content to 3 WordPress-style blogs using headless Chromium (Playwright) for login cookie generation and Axios for fast HTTP-based publishing.
+Automated article publisher for 3 WordPress-style blogs using:
+- a fast HTTP publishing path for normal operation
+- Playwright-based cookie generation and browser fallback when needed
+- API key protection
+- in-memory job queueing, retries, diagnostics, and cookie refresh scheduling
 
-**Target Sites:** `activoblog.com`, `blog-gold.com`, `aboutyoublog.com`
+## What This Version Adds
 
----
+- Protected `/publish` API via `x-api-key` or `Authorization: Bearer ...`
+- Credentials moved out of source and into environment variables
+- Cookie generation now fails loudly instead of hiding the real error
+- Automatic cookie refresh for missing/stale cookies
+- Background cookie refresh scheduler
+- Publish queue to avoid race conditions and concurrent session corruption
+- Structured JSON logs
+- `/health`, `/ready`, `/admin/status`, `/admin/jobs`, `/admin/refresh-cookies`
+- Rate limiting
+- Browser fallback publish path if the fast publish path fails
 
-## 🚀 Deploying with Docker (Recommended)
+## Required Environment
 
-### Step 1: Clone on Server
+Create a `.env` file from `.env.example`.
+
+Important variables:
+
+```bash
+PORT=3002
+API_KEYS=replace-with-a-secret-api-key
+
+ACTIVOBLOG_USERNAME=stud123
+ACTIVOBLOG_PASSWORD=replace-me
+
+BLOG_GOLD_USERNAME=stud123
+BLOG_GOLD_PASSWORD=replace-me
+
+ABOUTYOUBLOG_USERNAME=stud123
+ABOUTYOUBLOG_PASSWORD=replace-me
+```
+
+Optional tuning:
+
+```bash
+REQUEST_TIMEOUT_MS=30000
+PUBLISH_RETRY_ATTEMPTS=2
+PUBLISH_RETRY_BACKOFF_MS=2000
+QUEUE_CONCURRENCY=1
+MAX_QUEUE_SIZE=50
+JOB_TIMEOUT_MS=300000
+RATE_LIMIT_WINDOW_MS=60000
+RATE_LIMIT_MAX_REQUESTS=30
+COOKIE_REFRESH_SCHEDULER_ENABLED=true
+COOKIE_REFRESH_INTERVAL_MS=21600000
+COOKIE_MAX_AGE_MS=864000000
+BROWSER_FALLBACK_ENABLED=true
+STARTUP_COOKIE_REFRESH_ENABLED=false
+```
+
+## Docker Deployment
+
 ```bash
 git clone <your-repo-url> auto-article-post
 cd auto-article-post
-```
-
-### Step 2: Create sessions directory
-```bash
+cp .env.example .env
 mkdir -p sessions
+docker compose up -d --build
 ```
 
-### Step 3: Build & Start
-```bash
-docker-compose up -d --build
-```
-
-### Step 4: Verify it's running
-```bash
-curl http://localhost:3002/
-# → {"status":"ok","service":"auto-article-post","uptime":...}
-```
-
----
-
-## 🍪 Generating Cookies (First-time / Cookie Refresh)
-
-Cookies expire. Run this inside the container to regenerate them for all 3 sites:
+Health check:
 
 ```bash
-# Refresh all 3 sites
-docker exec -it auto-article-post node src/cookie_manager.js
-
-# Or refresh a single site
-docker exec -it auto-article-post node src/cookie_manager.js activoblog.com
+curl http://localhost:3002/health
+curl http://localhost:3002/ready
 ```
 
-> **Note:** The `sessions/` folder is mounted as a volume, so cookies persist across container restarts.
+## Publish API
 
----
+Headers:
 
-## 📡 API Usage
+```bash
+X-API-Key: your-secret-key
+```
 
-### POST `/publish`
-Publishes an article to a target site.
+Request using plain text:
 
-**Request:**
 ```bash
 curl -X POST http://localhost:3002/publish \
   -H "Content-Type: application/json" \
+  -H "X-API-Key: your-secret-key" \
   -d '{
     "domain": "activoblog.com",
     "title": "My Article Title",
-    "content": "<p>Article body goes here.</p>"
+    "content": "Paragraph 1\n\nParagraph 2"
   }'
 ```
 
-**Success Response:**
-```json
-{ "success": true, "link": "https://activoblog.com/my-article-title" }
-```
-
-**Error Response:**
-```json
-{ "success": false, "error": "Error message here" }
-```
-
-### GET `/`
-Health check endpoint.
+Request using raw HTML:
 
 ```bash
-curl http://localhost:3002/
+curl -X POST http://localhost:3002/publish \
+  -H "Content-Type: application/json" \
+  -H "X-API-Key: your-secret-key" \
+  -d '{
+    "domain": "activoblog.com",
+    "title": "My Article Title",
+    "content_html": "<p>Paragraph 1</p><p>Paragraph 2</p>"
+  }'
 ```
 
----
+Success response:
 
-## 🐳 Docker Commands Reference
+```json
+{
+  "success": true,
+  "requestId": "uuid",
+  "jobId": "uuid",
+  "link": "https://example.com/post-url",
+  "mode": "network"
+}
+```
 
-| Command | Description |
-|---------|-------------|
-| `docker-compose up -d --build` | Build image and start container |
-| `docker-compose down` | Stop and remove container |
-| `docker-compose logs -f` | Follow live logs |
-| `docker-compose restart` | Restart the container |
-| `docker exec -it auto-article-post node src/cookie_manager.js` | Refresh all cookies |
+## Admin Endpoints
 
----
+All admin endpoints require the same API key.
 
-## ⚠️ Important Notes
+Status:
 
-1. **Cookie Expiry**: Cookies expire every ~12 days. Run the cookie refresh command when publishing fails with auth errors.
-2. **Chromium on Server**: The Docker image installs all Chromium system dependencies — no extra setup needed on the server.
-3. **Port**: Server runs on port `3002`. Use a reverse proxy (Nginx, Caddy) to expose it publicly with SSL.
+```bash
+curl http://localhost:3002/admin/status \
+  -H "X-API-Key: your-secret-key"
+```
+
+Recent queue/jobs:
+
+```bash
+curl http://localhost:3002/admin/jobs \
+  -H "X-API-Key: your-secret-key"
+```
+
+Refresh all cookies:
+
+```bash
+curl -X POST http://localhost:3002/admin/refresh-cookies \
+  -H "Content-Type: application/json" \
+  -H "X-API-Key: your-secret-key" \
+  -d '{}'
+```
+
+Refresh one domain:
+
+```bash
+curl -X POST http://localhost:3002/admin/refresh-cookies \
+  -H "Content-Type: application/json" \
+  -H "X-API-Key: your-secret-key" \
+  -d '{"domain":"activoblog.com","force":true}'
+```
+
+## Operational Notes
+
+- Cookies are stored in `sessions/` and survive container restarts.
+- The container entrypoint fixes `sessions/` ownership before starting the app.
+- Background cookie refresh reduces expiry-related failures.
+- Queueing is enabled to reduce race conditions across concurrent publish requests.
+- If the fast publish path breaks, the service can fall back to a browser-driven publish attempt.

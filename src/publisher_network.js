@@ -1,224 +1,259 @@
-const axios = require('axios');
-const cheerio = require('cheerio');
-const fs = require('fs');
-const path = require('path');
-const { generateCookies } = require('./cookie_manager');
+const axios = require("axios");
+const cheerio = require("cheerio");
+const { config, getSiteConfig } = require("./config");
+const { AppError, toAppError } = require("./errors");
+const logger = require("./logger");
+const { ensureCookies } = require("./cookie_manager");
+const { buildPersona, microDelay, randomDelay } = require("./human");
+const { publishArticleViaBrowser } = require("./publisher_browser");
 
-// ─────────────────────────────────────────────
-//  HUMAN SIMULATION UTILITIES
-// ─────────────────────────────────────────────
-
-/**
- * Random delay between min and max milliseconds
- * Simulates human "thinking/reading" time
- */
-function randomDelay(minMs, maxMs) {
-    const ms = Math.floor(Math.random() * (maxMs - minMs + 1)) + minMs;
-    console.log(`   ⏱️  Waiting ${(ms / 1000).toFixed(1)}s (human pause)...`);
-    return new Promise(resolve => setTimeout(resolve, ms));
+function isSignInRedirect(response) {
+  const url = response?.request?.res?.responseUrl || "";
+  return url.includes("/sign-in");
 }
 
-/**
- * Short micro-delay (100ms–600ms) — simulates fast mouse movements / page scan
- */
-function microDelay() {
-    const ms = Math.floor(Math.random() * 500) + 100;
-    return new Promise(resolve => setTimeout(resolve, ms));
+function buildHeaders(cookieHeader, persona) {
+  return {
+    "User-Agent": persona.userAgent,
+    Cookie: cookieHeader,
+    Accept:
+      "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8,application/signed-exchange;v=b3;q=0.7",
+    "Accept-Language": persona.acceptLanguage,
+    "Accept-Encoding": "gzip, deflate, br",
+    "Cache-Control": "max-age=0",
+    "Sec-Fetch-Dest": "document",
+    "Sec-Fetch-Mode": "navigate",
+    "Sec-Fetch-Site": "same-origin",
+    "Sec-Fetch-User": "?1",
+    "Upgrade-Insecure-Requests": "1",
+    Connection: "keep-alive",
+  };
 }
 
-/**
- * Randomly pick one from an array
- */
-function pickRandom(arr) {
-    return arr[Math.floor(Math.random() * arr.length)];
+function buildErrorFromAxios(error, domain) {
+  return new AppError(`Network publish failed for ${domain}`, {
+    code: "NETWORK_PUBLISH_FAILED",
+    status: 502,
+    retryable: true,
+    details: {
+      axiosStatus: error?.response?.status || null,
+    },
+    cause: error,
+  });
 }
 
-// Rotate between real browser User-Agents so every request looks different
-const USER_AGENTS = [
-    'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36',
-    'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/123.0.0.0 Safari/537.36',
-    'Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:125.0) Gecko/20100101 Firefox/125.0',
-    'Mozilla/5.0 (Macintosh; Intel Mac OS X 14_4_1) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.4.1 Safari/605.1.15',
-    'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36',
-    'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/121.0.0.0 Safari/537.36 Edg/121.0.0.0',
-];
+function buildFormInputs(site, html) {
+  const $ = cheerio.load(html);
+  const formInputs = {};
 
-// Rotate Accept-Language to look like different regional users
-const ACCEPT_LANGUAGES = [
-    'en-US,en;q=0.9',
-    'en-GB,en;q=0.9,en-US;q=0.8',
-    'en-US,en;q=0.8,hi;q=0.6',
-    'en-CA,en;q=0.9,fr-CA;q=0.8',
-    'en-AU,en;q=0.9',
-];
+  $(`${site.selectors.formRoot} input, ${site.selectors.formRoot} textarea, ${site.selectors.formRoot} select`).each(
+    (index, element) => {
+      const name = $(element).attr("name");
+      const value = $(element).val() || "";
+      if ($(element).attr("type") === "checkbox" && !$(element).is(":checked")) {
+        return;
+      }
 
-// ─────────────────────────────────────────────
-//  COOKIE MANAGEMENT
-// ─────────────────────────────────────────────
-
-async function getCookies(domain) {
-    const cookiePath = path.join(__dirname, `../sessions/${domain}_cookies.json`);
-    
-    if (!fs.existsSync(cookiePath)) {
-        console.log(`[${domain}] No cookies found. Attempting initial login via Browser...`);
-        await generateCookies(domain);
+      if (name) {
+        formInputs[name] = value;
+      }
     }
-    
-    const cookiesJson = JSON.parse(fs.readFileSync(cookiePath, 'utf-8'));
-    return cookiesJson.map(c => `${c.name}=${c.value}`).join('; ');
+  );
+
+  return formInputs;
 }
 
-// ─────────────────────────────────────────────
-//  MAIN PUBLISH FUNCTION
-// ─────────────────────────────────────────────
+function extractFinalUrl(site, body, responseHeaders, domain, fallbackUrl) {
+  if (responseHeaders.location) {
+    return new URL(responseHeaders.location, `https://${domain}`).toString();
+  }
 
-async function publishArticle(domain, title, htmlContent) {
-    console.log(`\n🌐 Publishing to ${domain}...`);
+  const $ = cheerio.load(body);
+  return (
+    $(site.selectors.publishedUrl).attr("href") ||
+    $(site.selectors.viewPostLink).attr("href") ||
+    $(site.selectors.samplePermalink).text().trim() ||
+    fallbackUrl ||
+    "Published successfully"
+  );
+}
 
-    // Pick a random User-Agent and language for this session
-    const userAgent   = pickRandom(USER_AGENTS);
-    const acceptLang  = pickRandom(ACCEPT_LANGUAGES);
-
-    let cookieString = await getCookies(domain);
-    
-    const headers = {
-        'User-Agent'      : userAgent,
-        'Cookie'          : cookieString,
-        'Accept'          : 'text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8,application/signed-exchange;v=b3;q=0.7',
-        'Accept-Language' : acceptLang,
-        'Accept-Encoding' : 'gzip, deflate, br',
-        'Cache-Control'   : 'max-age=0',
-        'Sec-Fetch-Dest'  : 'document',
-        'Sec-Fetch-Mode'  : 'navigate',
-        'Sec-Fetch-Site'  : 'same-origin',
-        'Sec-Fetch-User'  : '?1',
-        'Upgrade-Insecure-Requests': '1',
-        'Connection'      : 'keep-alive',
-    };
-
-    // ── Step 1: Human pause before doing anything (1–5 sec) ──
-    console.log(`[${domain}] Opening editor page...`);
-    await randomDelay(1000, 5000);
-
-    const newPostUrl = `https://${domain}/new-post`;
-
-    let response;
-    try {
-        response = await axios.get(newPostUrl, { 
-            headers,
-            maxRedirects: 5 
-        });
-    } catch (err) {
-        if (err.response && [401, 403].includes(err.response.status) || err.response?.request?.res?.responseUrl?.includes('sign-in')) {
-            console.log(`[${domain}] Session expired! Re-authenticating...`);
-            await generateCookies(domain);
-            cookieString = await getCookies(domain);
-            headers['Cookie'] = cookieString;
-
-            // Human pause after re-auth before retrying
-            await randomDelay(2000, 6000);
-            response = await axios.get(newPostUrl, { headers });
-        } else {
-            throw err;
-        }
-    }
-    
-    if (response.request.res.responseUrl.includes('sign-in')) {
-        console.log(`[${domain}] Session still expired after re-auth. Re-authenticating...`);
-        await generateCookies(domain);
-        cookieString = await getCookies(domain);
-        headers['Cookie'] = cookieString;
-        await randomDelay(2000, 5000);
-        response = await axios.get(newPostUrl, { headers });
-    }
-
-    // ── Step 2: Simulate "reading/looking at" the editor page (2–7 sec) ──
-    console.log(`[${domain}] Editor loaded. Scanning form fields...`);
-    await randomDelay(2000, 7000);
-
-    const $ = cheerio.load(response.data);
-    const formInputs = {};
-
-    $('#post input, #post textarea, #post select').each((i, el) => {
-        const name  = $(el).attr('name');
-        const value = $(el).val() || '';
-        if ($(el).attr('type') === 'checkbox' && !$(el).is(':checked')) return;
-        if (name) formInputs[name] = value;
+async function networkPublishOnce(domain, title, htmlContent, context) {
+  const site = getSiteConfig(domain);
+  if (!site) {
+    throw new AppError(`Unsupported domain: ${domain}`, {
+      code: "UNSUPPORTED_DOMAIN",
+      status: 400,
     });
+  }
 
-    if (!formInputs['_wpnonce']) {
-        throw new Error(`[${domain}] Failed to retrieve CSRF tokens. Is the layout different?`);
-    }
+  const persona = buildPersona();
+  let cookieState = await ensureCookies(domain, {
+    requestId: context.requestId,
+    reason: "publish",
+  });
+  const headers = buildHeaders(cookieState.cookieHeader, persona);
 
-    // ── Step 3: Simulate typing title (micro delay) ──
-    console.log(`[${domain}] Typing title...`);
-    await microDelay(); // small pause before starting to type
+  logger.info("publish.network.open_editor", {
+    requestId: context.requestId,
+    domain,
+    attempt: context.attempt,
+  });
+  await randomDelay(800, 2000);
 
-    formInputs['post_title'] = title;
-
-    // Pause between title and content (like tabbing to next field) — 1–4 sec
-    await randomDelay(1000, 4000);
-
-    // ── Step 4: Simulate pasting/typing content ──
-    console.log(`[${domain}] Entering article content...`);
-    formInputs['content'] = htmlContent;
-    formInputs['publish']  = 'Publish';
-    delete formInputs['save'];
-
-    // ── Step 5: Human pause before clicking Publish (3–8 sec) ──
-    // This mimics a human reviewing the post before hitting publish
-    console.log(`[${domain}] Reviewing post before publishing...`);
-    await randomDelay(3000, 8000);
-
-    console.log(`[${domain}] Clicking Publish...`);
-
-    // ── Step 6: Submit the post ──
-    const postHeaders = {
-        ...headers,
-        'Content-Type' : 'application/x-www-form-urlencoded',
-        'Origin'       : `https://${domain}`,
-        'Referer'      : newPostUrl,
-    };
-
-    const formData = new URLSearchParams(formInputs).toString();
-
-    const postResponse = await axios.post(newPostUrl, formData, {
-        headers       : postHeaders,
-        maxRedirects  : 0,
-        validateStatus: (status) => status >= 200 && status < 400
+  let response;
+  try {
+    response = await axios.get(site.urls.newPost, {
+      headers,
+      timeout: config.requestTimeoutMs,
+      maxRedirects: 5,
     });
-    
-    // ── Step 7: Short pause after hitting publish (like waiting for redirect) ──
-    await microDelay();
-
-    let finalUrl = 'Published successfully (unknown URL)';
-
-    if (postResponse.status === 302 && postResponse.headers.location) {
-        console.log(`[${domain}] Redirected to: ${postResponse.headers.location}`);
-        const editUrl = new URL(postResponse.headers.location, `https://${domain}`).toString();
-
-        // Human pause before loading the edit/view page (1–3 sec)
-        await randomDelay(1000, 3000);
-
-        const editPage = await axios.get(editUrl, { headers });
-        const $$       = cheerio.load(editPage.data);
-        const viewLink = $$('#sample-permalink').text()
-            || $$('a:contains("View post")').attr('href')
-            || $$('a.view-post-link').attr('href');
-        
-        finalUrl = viewLink ? viewLink.replace(/\s+/g, '') : editUrl;
-
+  } catch (error) {
+    if (
+      (error.response && [401, 403].includes(error.response.status)) ||
+      error.response?.request?.res?.responseUrl?.includes("/sign-in")
+    ) {
+      cookieState = await ensureCookies(domain, {
+        requestId: context.requestId,
+        force: true,
+        reason: "auth-refresh",
+      });
+      headers.Cookie = cookieState.cookieHeader;
+      response = await axios.get(site.urls.newPost, {
+        headers,
+        timeout: config.requestTimeoutMs,
+        maxRedirects: 5,
+      });
     } else {
-        const $$ = cheerio.load(postResponse.data);
-        const viewLink = $$('#published-url a').attr('href')
-            || $$('a').filter((i, el) => $$(el).text().includes('View your post')).attr('href')
-            || $$('#sample-permalink').text();
-        
-        if (viewLink) finalUrl = viewLink;
+      throw buildErrorFromAxios(error, domain);
     }
+  }
 
-    console.log(`✅ [${domain}] Article Published! Link: ${finalUrl}`);
-    return finalUrl;
+  if (isSignInRedirect(response)) {
+    cookieState = await ensureCookies(domain, {
+      requestId: context.requestId,
+      force: true,
+      reason: "redirect-refresh",
+    });
+    headers.Cookie = cookieState.cookieHeader;
+    response = await axios.get(site.urls.newPost, {
+      headers,
+      timeout: config.requestTimeoutMs,
+      maxRedirects: 5,
+    });
+  }
+
+  await randomDelay(1000, 2500);
+  const formInputs = buildFormInputs(site, response.data);
+  if (!formInputs._wpnonce) {
+    throw new AppError(`Failed to retrieve editor tokens for ${domain}`, {
+      code: "EDITOR_LAYOUT_CHANGED",
+      status: 502,
+      retryable: true,
+    });
+  }
+
+  formInputs.post_title = title;
+  formInputs.content = htmlContent;
+  formInputs.publish = "Publish";
+  delete formInputs.save;
+
+  await randomDelay(700, 1800);
+  const postHeaders = {
+    ...headers,
+    "Content-Type": "application/x-www-form-urlencoded",
+    Origin: `https://${domain}`,
+    Referer: site.urls.newPost,
+  };
+
+  const postResponse = await axios.post(site.urls.newPost, new URLSearchParams(formInputs).toString(), {
+    headers: postHeaders,
+    timeout: config.requestTimeoutMs,
+    maxRedirects: 0,
+    validateStatus: (status) => status >= 200 && status < 400,
+  });
+
+  await microDelay();
+  if ((postResponse.headers.location || "").includes("/sign-in")) {
+    throw new AppError(`Session expired while publishing to ${domain}`, {
+      code: "AUTH_EXPIRED_DURING_PUBLISH",
+      status: 502,
+      retryable: true,
+    });
+  }
+
+  const finalUrl = extractFinalUrl(
+    site,
+    postResponse.data || "",
+    postResponse.headers || {},
+    domain,
+    postResponse.request?.res?.responseUrl || null
+  );
+
+  return {
+    link: finalUrl,
+    mode: "network",
+  };
 }
 
-module.exports = { publishArticle };
+async function publishArticle(domain, title, htmlContent, context = {}) {
+  let lastError = null;
+
+  for (let attempt = 1; attempt <= config.publishRetryAttempts; attempt += 1) {
+    try {
+      const result = await networkPublishOnce(domain, title, htmlContent, {
+        ...context,
+        attempt,
+      });
+      logger.info("publish.success", {
+        requestId: context.requestId,
+        domain,
+        attempt,
+        mode: result.mode,
+        link: result.link,
+      });
+      return result;
+    } catch (error) {
+      lastError = toAppError(error, {
+        code: "PUBLISH_FAILED",
+        status: 502,
+        retryable: true,
+      });
+
+      logger.warn("publish.attempt.failed", {
+        requestId: context.requestId,
+        domain,
+        attempt,
+        error: lastError,
+      });
+
+      if (!lastError.retryable || attempt >= config.publishRetryAttempts) {
+        break;
+      }
+
+      await randomDelay(
+        config.publishRetryBackoffMs,
+        config.publishRetryBackoffMs + 1500
+      );
+    }
+  }
+
+  if (config.browserFallbackEnabled) {
+    logger.warn("publish.browser_fallback.start", {
+      requestId: context.requestId,
+      domain,
+      error: lastError,
+    });
+
+    return publishArticleViaBrowser(domain, title, htmlContent, {
+      requestId: context.requestId,
+      requestTimeoutMs: config.requestTimeoutMs,
+    });
+  }
+
+  throw lastError;
+}
+
+module.exports = {
+  publishArticle,
+};
